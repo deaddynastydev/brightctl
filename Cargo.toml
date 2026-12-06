@@ -1,0 +1,39 @@
+[package]
+name = "brightctl"
+version = "0.1.0"
+edition = "2021"
+description = "Windows monitor brightness control: DDC/CI CLI + tray GUI"
+license = "MIT"
+keywords = ["windows", "brightness", "ddc", "monitor", "tray"]
+categories = ["command-line-utilities", "gui"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+eframe = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tray-icon = "0.14"
+winreg = "0.52"
+wmi = "0.14"
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Dwm",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_ColorSystem",
+  "Win32_Devices_Display",
+  "Win32_System_Console",
+  "Win32_System_Threading",
+  "Win32_Security",
+] }
+
+[[bin]]
+name = "brightctl"
+path = "src/main.rs"
+
+[[bin]]
+name = "brightgui"
+path = "src/bin/brightgui.rs"
+
+[profile.release]
+strip = true

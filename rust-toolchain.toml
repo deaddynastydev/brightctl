@@ -1,0 +1,3 @@
+# Pin the MSVC target: this project uses windows-rs and DDC/CI; MSVC is the canonical Windows target for the windows crate.
+[toolchain]
+channel = "stable-x86_64-pc-windows-msvc"

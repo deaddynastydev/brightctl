@@ -1,0 +1,5 @@
+/target
+*.pdb
+*.exe.tmp
+# local artifacts
+/packaging/output
