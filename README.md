@@ -29,6 +29,14 @@ channel, `dxva2.dll`) when the monitor supports it; on laptops and panels
 without DDC/CI the GUI falls back to **WMI** (`WmiMonitorBrightnessMethods`
 via PowerShell), which is slower but works for built-in displays.
 
+### Download
+
+A ready installer ships with every release — no Rust toolchain required:
+
+**[Download the latest installer →](https://github.com/deaddynastydev/brightctl/releases/latest)**
+
+Run the downloaded `brightctl-<version>-setup.exe`: it installs per-user (no admin rights) into `%LOCALAPPDATA%\Programs\brightctl`, adds Start Menu shortcuts for both `brightctl.exe` and `brightgui.exe`, and can be removed any time via Windows Settings → Apps.
+
 ### Build
 
 Requires Rust (see *Troubleshooting* for the toolchain note).
@@ -44,9 +52,9 @@ Artifacts:
 | CLI | `target\release\brightctl.exe` |
 | GUI | `target\release\brightgui.exe` |
 
-### Install (installer)
+### Installer (build it yourself)
 
-After building, compile the installer with Inno Setup (`packaging\brightctl.iss`) and run `packaging\output\brightctl-<version>-setup.exe` — it installs per-user without admin rights into `%LOCALAPPDATA%\Programs\brightctl` with Start Menu shortcuts. Uninstall via Windows Settings → Apps.
+If you prefer building from source: after `cargo build --release`, compile the installer with Inno Setup (`packaging\brightctl.iss`) and run `packaging\output\brightctl-<version>-setup.exe`. The result installs exactly like the downloaded one — per-user, without admin rights.
 
 ### CLI usage
 
@@ -158,6 +166,14 @@ exit. The same menu accepts the command names directly (`set 50`).
 (`WmiMonitorBrightnessMethods` через PowerShell) — медленнее, но работает
 для встроенных экранов.
 
+### Скачивание
+
+К каждому релизу публикуется готовый установщик — тулчейн Rust не нужен:
+
+**[Скачать последний установщик →](https://github.com/deaddynastydev/brightctl/releases/latest)**
+
+Запустите скачанный `brightctl-<версия>-setup.exe`: установка выполняется для текущего пользователя (без прав администратора) в `%LOCALAPPDATA%\Programs\brightctl`, ярлыки обеих программ (`brightctl.exe` и `brightgui.exe`) попадают в меню «Пуск». Удалить можно в любой момент через «Параметры Windows» → «Приложения».
+
 ### Сборка
 
 Нужен Rust (см. «Решение проблем» про тулчейн).
@@ -173,9 +189,9 @@ cargo build --release
 | CLI | `target\release\brightctl.exe` |
 | GUI | `target\release\brightgui.exe` |
 
-### Установка (установщик)
+### Установщик (сборка вручную)
 
-После сборки скомпилируйте установщик с помощью Inno Setup (`packaging\brightctl.iss`) и запустите `packaging\output\brightctl-<версия>-setup.exe` — установка выполняется для текущего пользователя без прав администратора в `%LOCALAPPDATA%\Programs\brightctl`, ярлыки добавляются в меню «Пуск». Удаление — через «Параметры Windows» → «Приложения».
+Если хотите собрать всё самостоятельно: после `cargo build --release` скомпилируйте установщик с помощью Inno Setup (`packaging\brightctl.iss`) и запустите `packaging\output\brightctl-<версия>-setup.exe`. Ставится точно так же, как скачанный — для текущего пользователя, без прав администратора.
 
 ### Команды CLI
 
