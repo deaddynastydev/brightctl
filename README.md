@@ -1,5 +1,7 @@
 # brightctl
 
+[![CI](https://github.com/deaddynastydev/brightctl/actions/workflows/ci.yml/badge.svg)](https://github.com/deaddynastydev/brightctl/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![Release](https://img.shields.io/github/v/release/deaddynastydev/brightctl)](https://github.com/deaddynastydev/brightctl/releases/latest)
+
 Monitor brightness control for Windows: a command-line tool, an interactive
 terminal mode and a desktop GUI — all speaking DDC/CI to external monitors,
 with an automatic WMI fallback for laptop panels that have no DDC/CI.
