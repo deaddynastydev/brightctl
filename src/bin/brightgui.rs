@@ -4,7 +4,7 @@
 //! Controls monitor brightness via DDC/CI (external monitors) or the WMI
 //! laptop-panel fallback, with a dark amber "sun" theme.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,8 +30,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::ColorSystem::{GetDeviceGammaRamp, SetDeviceGammaRamp};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetSystemMetrics, GetWindowLongPtrW, IsWindowVisible, PostMessageW,
-    SetWindowLongPtrW, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN, WM_PAINT, WS_EX_TOOLWINDOW,
+    FindWindowW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, PostMessageW,
+    SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, WM_PAINT, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 /// Throttle for DDC/CI hardware writes while interacting.
@@ -73,11 +74,77 @@ const GAMMA_RAMP_LEN: usize = 768;
 /// Width of the night-mode strength slider.
 const NIGHT_SLIDER_WIDTH: f32 = 120.0;
 
+/// Coordinate that parks the main window fully off-screen instead of
+/// hiding it. Rationale: eframe 0.29 turns egui repaint timers into
+/// `window.request_redraw()`, winit 0.30 latches that as an internal paint
+/// (RDW_INTERNALPAINT), and Windows never converts an internal paint into
+/// WM_PAINT for a hidden window — the redraw request is never consumed,
+/// eframe leaves the control flow at `Poll` and the event loop busy-spins
+/// at ~100% of one core for as long as the window stays hidden (upstream
+/// egui #7776, fixed only in eframe 0.34 via PR #7905). A window parked at
+/// (-32000, -32000) with the tool-window ex-style is invisible to the
+/// user, absent from the taskbar and Alt-Tab, but still "visible" to the
+/// OS, so WM_PAINT keeps flowing and the event loop sleeps normally.
+const OFFSCREEN_COORD: i32 = -32000;
+
+/// Outer position the window had before it was parked off-screen
+/// (i32::MAX = nothing saved). Recorded by [`hide_main_window`] because
+/// `last_full_pos` is only filled while the window is on screen.
+static PARKED_X: AtomicI32 = AtomicI32::new(i32::MAX);
+static PARKED_Y: AtomicI32 = AtomicI32::new(i32::MAX);
+
+/// Whether a window rect means "parked off-screen by [`hide_main_window`]".
+fn rect_is_parked(rect: &RECT) -> bool {
+    rect.left <= OFFSCREEN_COORD && rect.top <= OFFSCREEN_COORD
+}
+
+/// The outer position saved by the last park, in physical pixels.
+fn parked_pos() -> Option<egui::Pos2> {
+    let x = PARKED_X.load(Ordering::Relaxed);
+    (x != i32::MAX).then(|| egui::pos2(x as f32, PARKED_Y.load(Ordering::Relaxed) as f32))
+}
+
 /// Hide the main window (tray mode): one shared helper for the
 /// start-hidden path, the close-to-tray path and the Popup-mode close
-/// paths.
+/// paths. Parks the window off-screen (see OFFSCREEN_COORD) instead of
+/// hiding it; the show paths move it back with their OuterPosition
+/// commands, falling back to [`parked_pos`] where they do not set one.
 fn hide_main_window(ctx: &egui::Context) {
-    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    let Some(hwnd) = find_main_window() else {
+        // The native window does not exist yet (earliest startup frames):
+        // fall back to the egui hide; enforce_start_hidden retries anyway.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        return;
+    };
+    unsafe {
+        // Remember where the window came from; re-parking must not
+        // overwrite the saved position with the off-screen rect.
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() && !rect_is_parked(&rect) {
+            PARKED_X.store(rect.left, Ordering::Relaxed);
+            PARKED_Y.store(rect.top, Ordering::Relaxed);
+        }
+        // Tool-window while parked: no taskbar button, not in Alt-Tab.
+        // The app-window bit must be cleared as well: winit (re-)adds
+        // WS_EX_APPWINDOW on its style refreshes, and with both bits set
+        // Windows still shows a taskbar button for the parked window.
+        // Full-mode show paths restore both via window_style_needed.
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let _ = SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            (ex_style | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize),
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            OFFSCREEN_COORD,
+            OFFSCREEN_COORD,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 }
 
 /// Which transport the GUI is driving. The concrete transport is OWNED by
@@ -431,7 +498,14 @@ impl WorkerShared {
     /// Record an event and wake the UI so it drains it promptly.
     fn push(&self, event: WorkerEvent) {
         self.lock_events().push(event);
-        self.egui.request_repaint();
+        // request_redraw on a HIDDEN window spins winit's loop at ~100% of
+        // one core: the redraw flag is set but RedrawRequested is never
+        // delivered nor cleared for invisible windows, so about_to_wait
+        // busy-loops on it. Only a visible window may schedule an egui
+        // repaint here; a hidden one is woken by the WM_PAINT post below.
+        if main_window_visible() {
+            self.egui.request_repaint();
+        }
         // request_repaint alone cannot wake a hidden window (see
         // wake_hidden_main_window).
         wake_hidden_main_window();
@@ -718,8 +792,8 @@ impl BrightApp {
     /// Enforce the hidden start for the first frames: eframe 0.29 shows
     /// every window after its first painted frame (`post_rendering` →
     /// `set_visible(true)`, the anti-white-flash hack), overriding the
-    /// viewport builder, so the hide command must be repeated until that
-    /// first show has been re-hidden.
+    /// viewport builder, so the park-off-screen must be repeated until
+    /// that first show has been parked as well.
     fn enforce_start_hidden(&mut self, ctx: &egui::Context) {
         if self.start_hidden_enforced {
             return;
@@ -952,6 +1026,12 @@ impl BrightApp {
         }
         // Hidden (either mode): enter Popup mode and show the flyout.
         let pos = clamp_popup_position(position, rect, ctx);
+        // The user explicitly asked for the window: stop the start-hidden
+        // enforcement. Its park budget counts update() calls, and a parked
+        // window gets almost none, so the budget can stay armed for many
+        // minutes; without this, the next frame would re-park this popup
+        // right after it opened (the disappearing-first-click bug).
+        self.start_hidden_enforced = true;
         running.popup_pos = Some(pos);
         running.mode = WinMode::Popup;
         self.window_style_needed = true;
@@ -977,6 +1057,20 @@ impl BrightApp {
     /// Tray menu «Открыть»/Open: show the main window in Full mode,
     /// restoring the saved full-window geometry after a Popup-mode visit.
     fn open_full_window(&mut self, ctx: &egui::Context) {
+        // Explicit show request: stop the start-hidden enforcement (see
+        // toggle_popup) so its remaining park frames cannot undo this.
+        self.start_hidden_enforced = true;
+        // A parked (off-screen) window must be moved back on screen before
+        // it can be focused: Visible(true) alone would no-op on it and
+        // Focus would target an invisible window. last_full_pos is only
+        // recorded while the window is on screen, so fall back to the
+        // position saved by hide_main_window before the park.
+        if !main_window_visible() {
+            if let Some(pos) = self.last_full_pos.or(parked_pos()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            }
+            self.window_style_needed = true;
+        }
         if let Screen::Running(running) = &mut self.screen {
             if running.mode == WinMode::Popup {
                 running.mode = WinMode::Full;
@@ -1120,8 +1214,16 @@ fn apply_window_mode_style(mode: WinMode, needed: &mut bool) {
     unsafe {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let ex_style = match mode {
-            WinMode::Popup => ex_style | WS_EX_TOOLWINDOW.0 as isize,
-            WinMode::Full => ex_style & !(WS_EX_TOOLWINDOW.0 as isize),
+            // Popup: tool-window, no taskbar button. winit re-adds
+            // WS_EX_APPWINDOW on its style refreshes, so clear it here too
+            // (the tool-window bit alone does not drop the button).
+            WinMode::Popup => {
+                (ex_style | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize)
+            }
+            // Full: an ordinary window — tool-window off, app-window on.
+            WinMode::Full => {
+                (ex_style & !(WS_EX_TOOLWINDOW.0 as isize)) | WS_EX_APPWINDOW.0 as isize
+            }
         };
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
     }
@@ -1148,18 +1250,31 @@ fn find_main_window() -> Option<HWND> {
     None
 }
 
-/// Whether the main window is currently visible, straight from the OS.
-/// egui 0.29 does not expose window visibility, and the OS answer also
-/// covers the startup frames where eframe force-shows the window
-/// (anti-white-flash) regardless of our own state.
+/// Whether the main window is currently visible to the USER, straight from
+/// the OS: enumerated, not hidden, and not parked off-screen (a parked
+/// window passes IsWindowVisible — see hide_main_window). egui 0.29 does
+/// not expose window visibility, and the OS answer also covers the startup
+/// frames where eframe force-shows the window (anti-white-flash) regardless
+/// of our own state.
 fn main_window_visible() -> bool {
-    find_main_window()
-        .map(|h| unsafe { IsWindowVisible(h).as_bool() })
-        .unwrap_or(false)
+    let Some(hwnd) = find_main_window() else {
+        return false;
+    };
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() && rect_is_parked(&rect) {
+            return false;
+        }
+    }
+    true
 }
 
-/// Wake the main window's frame loop while it is hidden: Windows never sends
-/// WM_PAINT for a hidden window, and eframe 0.29 only runs update() from
+/// Wake the main window's frame loop while the user cannot see it (hidden
+/// or parked off-screen): Windows never sends WM_PAINT for a hidden
+/// window, and eframe 0.29 only runs update() from
 /// RedrawRequested (its repaint timers merely end in
 /// window.request_redraw(), which is suppressed for hidden windows), so
 /// request_repaint alone would let tray and worker events pile up unseen.
@@ -1176,7 +1291,7 @@ fn wake_hidden_main_window() {
         return; // window not enumerable yet; nothing to wake
     };
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() {
+        if !main_window_visible() {
             let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
         }
     }
@@ -2107,8 +2222,12 @@ impl Running {
             }
         }
         if self.menu_grace_until.is_some() {
-            // Keep ticking until the grace window expires.
-            ui.ctx().request_repaint_after(Duration::from_millis(80));
+            // Keep ticking until the grace window expires. Hidden windows
+            // are woken by event posts, not by timers (see
+            // wake_hidden_main_window).
+            if main_window_visible() {
+                ui.ctx().request_repaint_after(Duration::from_millis(80));
+            }
         }
 
         if let Some(selection) = clicked {
@@ -2272,11 +2391,18 @@ impl eframe::App for BrightApp {
                             );
                         });
                     });
-                ctx.request_repaint_after(Duration::from_millis(33));
+                // A hidden window gets no repaint timers (see the comment at
+                // the Running branch below); the worker's Ready event wakes
+                // it via wake_hidden_main_window instead.
+                if main_window_visible() {
+                    ctx.request_repaint_after(Duration::from_millis(33));
+                }
             }
             Screen::Failed(message) => {
                 retry = failed_screen(ctx, message, self.lang);
-                ctx.request_repaint_after(Duration::from_secs(1));
+                if main_window_visible() {
+                    ctx.request_repaint_after(Duration::from_secs(1));
+                }
             }
             Screen::Running(running) => {
                 if let Some(delta) = key_step(ctx, running.slider_focused) {
@@ -2286,7 +2412,10 @@ impl eframe::App for BrightApp {
 
                 // Remember the full-window geometry while it is in Full
                 // mode, so a later switch to Popup mode can restore it.
-                if running.mode == WinMode::Full {
+                // Skipped while the window is parked off-screen: a parked
+                // window reports (-32000, -32000) here and would poison the
+                // saved position.
+                if running.mode == WinMode::Full && main_window_visible() {
                     let (inner_size, outer_pos) = ctx.input(|i| {
                         let vp = i.viewport();
                         (
@@ -2336,13 +2465,27 @@ impl eframe::App for BrightApp {
 
                 // Popup mode stays lively at ~7 fps (150 ms) while visible;
                 // a pending write shortens that further (repaint_delay).
-                // Full mode and hidden windows keep the plain pacing.
-                let delay = if main_window_visible() && running.mode == WinMode::Popup {
-                    running.repaint_delay().min(Duration::from_millis(150))
-                } else {
-                    running.repaint_delay()
-                };
-                ctx.request_repaint_after(delay);
+                // Full mode keeps the plain pacing.
+                //
+                // A HIDDEN window schedules no repaints at all: eframe 0.29
+                // turns repaint timers into window.request_redraw(), which
+                // winit suppresses for hidden windows, degenerating the
+                // event loop into a busy spin (~100% of one core). Real
+                // events reach a hidden window through the WM_PAINT posts
+                // in WorkerShared::push and the tray listener threads (see
+                // wake_hidden_main_window); showing the window again
+                // requests its own repaint. A window parked off-screen
+                // (hide_main_window) counts as hidden here; unlike a truly
+                // hidden window it could consume timers, but keeping them
+                // off preserves the near-zero idle CPU of tray mode.
+                if main_window_visible() {
+                    let delay = if running.mode == WinMode::Popup {
+                        running.repaint_delay().min(Duration::from_millis(150))
+                    } else {
+                        running.repaint_delay()
+                    };
+                    ctx.request_repaint_after(delay);
+                }
 
                 // Borrow of `running` ends above; the tray-menu rebuild and
                 // window retitle need the whole App.
@@ -2682,7 +2825,12 @@ fn listen_for_tray_events(
         let receiver = MenuEvent::receiver();
         while let Ok(event) = receiver.recv() {
             let _ = menu_tx.send(event);
-            menu_ctx.request_repaint();
+            // Hidden windows are woken by the WM_PAINT post below; a
+            // request_redraw here would spin the hidden loop (see
+            // WorkerShared::push).
+            if main_window_visible() {
+                menu_ctx.request_repaint();
+            }
             wake_hidden_main_window();
         }
     });
@@ -2691,7 +2839,10 @@ fn listen_for_tray_events(
         let receiver = TrayIconEvent::receiver();
         while let Ok(event) = receiver.recv() {
             let _ = tray_tx.send(event);
-            tray_ctx.request_repaint();
+            // Same as the menu thread above: no request_redraw while hidden.
+            if main_window_visible() {
+                tray_ctx.request_repaint();
+            }
             wake_hidden_main_window();
         }
     });
