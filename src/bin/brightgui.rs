@@ -16,23 +16,22 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, POINT, RECT, WPARAM,
+    GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HWND, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DWM_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
+    DWM_WINDOW_CORNER_PREFERENCE,
 };
-use windows::Win32::UI::ColorSystem::{GetDeviceGammaRamp, SetDeviceGammaRamp};
 use windows::Win32::Graphics::Gdi::{
-    CreateDCW, DeleteDC, EnumDisplayDevicesW, GetMonitorInfoW,
-    DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MonitorFromPoint,
+    CreateDCW, DeleteDC, EnumDisplayDevicesW, GetMonitorInfoW, MonitorFromPoint, DISPLAY_DEVICEW,
+    DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::ColorSystem::{GetDeviceGammaRamp, SetDeviceGammaRamp};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GWL_EXSTYLE, GetSystemMetrics, GetWindowLongPtrW, IsWindowVisible,
-    PostMessageW, SetWindowLongPtrW, SM_CXSCREEN, SM_CYSCREEN, WM_PAINT, WS_EX_TOOLWINDOW,
+    FindWindowW, GetSystemMetrics, GetWindowLongPtrW, IsWindowVisible, PostMessageW,
+    SetWindowLongPtrW, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN, WM_PAINT, WS_EX_TOOLWINDOW,
 };
 
 /// Throttle for DDC/CI hardware writes while interacting.
@@ -45,9 +44,12 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 const HIGHLIGHT_FOR: Duration = Duration::from_millis(1200);
 /// Debounce window for tray-icon clicks (tray-icon sends Down and Up clicks).
 const TRAY_CLICK_DEBOUNCE: Duration = Duration::from_millis(250);
-/// Popup viewport size in logical points.
+/// Popup flyout size in logical points.
 const POPUP_WIDTH: f32 = 300.0;
 const POPUP_HEIGHT: f32 = 88.0;
+/// Default Full-mode window size in logical points (NativeOptions in main);
+/// restored when switching back to Full mode from Popup mode.
+const FULL_WINDOW_SIZE: [f32; 2] = [440.0, 452.0];
 
 // Theme colors.
 const BG: egui::Color32 = egui::Color32::from_rgb(0x10, 0x10, 0x14);
@@ -71,13 +73,9 @@ const GAMMA_RAMP_LEN: usize = 768;
 /// Width of the night-mode strength slider.
 const NIGHT_SLIDER_WIDTH: f32 = 120.0;
 
-/// Identifies the tray popup viewport.
-fn popup_viewport_id() -> egui::ViewportId {
-    egui::ViewportId(egui::Id::new("brightctl-popup"))
-}
-
-/// Hide the main window (tray mode): one shared helper for both the
-/// start-hidden path and the close-to-tray path.
+/// Hide the main window (tray mode): one shared helper for the
+/// start-hidden path, the close-to-tray path and the Popup-mode close
+/// paths.
 fn hide_main_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
 }
@@ -211,15 +209,11 @@ impl Lang {
             Str::AutostartWithWindows => ("Автозапуск с Windows", "Launch at Windows startup"),
             Str::NightMode => ("Ночной режим", "Night mode"),
             Str::NightModeStatus => ("Ночной режим: ", "Night mode: "),
-            Str::HotkeysHint => (
-                "Горячие клавиши: ← → ±1, ↑ ↓ ±5",
-                "Hotkeys: ← → ±1, ↑ ↓ ±5",
-            ),
+            Str::HotkeysHint => ("Горячие клавиши: ← → ±1, ↑ ↓ ±5", "Hotkeys: ← → ±1, ↑ ↓ ±5"),
             Str::ReadingMonitors => ("Чтение мониторов…", "Reading monitors…"),
-            Str::FailedToGetBrightness => (
-                "Не удалось получить яркость",
-                "Failed to get brightness",
-            ),
+            Str::FailedToGetBrightness => {
+                ("Не удалось получить яркость", "Failed to get brightness")
+            }
             Str::Retry => ("Повторить", "Retry"),
             Str::ErrorPrefix => ("Ошибка: ", "Error: "),
             Str::ExternalChange => (
@@ -340,10 +334,7 @@ enum WorkerMsg {
     /// (Re-)enumerate monitors and report the resulting transport.
     Init,
     /// Write a brightness percent to the selected monitor(s).
-    Set {
-        percent: u8,
-        selection: Selection,
-    },
+    Set { percent: u8, selection: Selection },
     /// Read the current brightness of the selected monitor.
     Query {
         kind: ReadKind,
@@ -441,6 +432,9 @@ impl WorkerShared {
     fn push(&self, event: WorkerEvent) {
         self.lock_events().push(event);
         self.egui.request_repaint();
+        // request_repaint alone cannot wake a hidden window (see
+        // wake_hidden_main_window).
+        wake_hidden_main_window();
     }
 
     /// Drain all pending events (called once per frame on the UI thread).
@@ -463,11 +457,13 @@ impl WorkerShared {
 
     /// Mirror the UI language into the worker state.
     fn set_lang(&self, lang: Lang) {
-        self.lang
-            .store(match lang {
+        self.lang.store(
+            match lang {
                 Lang::Ru => 0,
                 Lang::En => 1,
-            }, Ordering::Relaxed);
+            },
+            Ordering::Relaxed,
+        );
     }
 
     /// The current language as its config-file representation.
@@ -483,7 +479,9 @@ impl WorkerShared {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lock_night_originals(&self) -> std::sync::MutexGuard<'_, Vec<(String, [u16; GAMMA_RAMP_LEN])>> {
+    fn lock_night_originals(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Vec<(String, [u16; GAMMA_RAMP_LEN])>> {
         self.night_originals
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -520,11 +518,20 @@ enum Screen {
     Running(Running),
 }
 
+/// Which shape the main window currently has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WinMode {
+    /// The normal window: title bar, resizable, taskbar button.
+    Full,
+    /// The compact tray flyout: borderless, small, tool-window styled.
+    Popup,
+}
+
 /// Live state for the normal operating screen.
 ///
-/// Also the single source of truth shared by the main window, the tray popup
-/// viewport and the hotkeys: every brightness change funnels through the same
-/// request/flush/write path here.
+/// Also the single source of truth shared by the main window (in Full and
+/// Popup mode) and the hotkeys: every brightness change funnels through the
+/// same request/flush/write path here.
 struct Running {
     /// Transport tag only: the transport itself lives on the worker thread.
     transport: TransportKind,
@@ -543,9 +550,9 @@ struct Running {
     status: Status,
     /// Persist the committed brightness after every successful write.
     save_on_change: bool,
-    /// Tray popup viewport is currently open.
-    popup_open: bool,
-    /// Popup position in logical points, captured from the tray click.
+    /// Current window mode: full window or compact tray flyout.
+    mode: WinMode,
+    /// Popup-mode position in logical points, captured from the tray click.
     popup_pos: Option<egui::Pos2>,
     /// Commands to the hardware/config worker thread.
     tx: Sender<WorkerMsg>,
@@ -600,8 +607,15 @@ struct BrightApp {
     autostart_on: bool,
     /// DWM styling was already applied to the main window.
     dwm_done: bool,
-    /// The popup window needs its tool-window style (re-set on every open).
-    popup_style_needed: bool,
+    /// The tool-window ex-style must be re-applied after a window mode
+    /// switch (Popup mode sets it, Full mode clears it).
+    window_style_needed: bool,
+    /// Last known Full-mode inner size, restored when leaving Popup mode.
+    /// Kept on the App (not the per-enumeration Running state) so it
+    /// survives a re-enumeration.
+    last_full_size: [f32; 2],
+    /// Last known Full-mode outer position, if the window reported one.
+    last_full_pos: Option<egui::Pos2>,
     last_tray_click: Option<Instant>,
     /// `--tray`/`--minimized`: start with the main window hidden.
     start_hidden: bool,
@@ -621,7 +635,7 @@ struct BrightApp {
     /// Counts worker (re-)enumerations; lets stale reads be discarded.
     epoch: u64,
     /// UI state carried across a re-enumeration until the worker reports.
-    carry: Option<(bool, Option<egui::Pos2>, bool)>,
+    carry: Option<(WinMode, Option<egui::Pos2>, bool)>,
 }
 
 impl BrightApp {
@@ -675,58 +689,6 @@ impl BrightApp {
         let (tray_tx, tray_rx) = std::sync::mpsc::channel();
         listen_for_tray_events(&cc.egui_ctx, menu_tx, tray_tx);
 
-        // WM_PAINT pump: while the main window is hidden, Windows never
-        // sends WM_PAINT, and eframe's request_repaint lands in
-        // window.request_redraw(), which is suppressed for hidden windows —
-        // so tray events would pile up and update() would never run (the
-        // saved brightness would never be applied). Post WM_PAINT ourselves:
-        // winit validates the (empty) update region and emits
-        // RedrawRequested, which runs update() and drains the tray queues.
-        // The tray popup is a separate viewport shown via
-        // show_viewport_immediate: an immediate viewport is painted only as
-        // part of the root (main) window's frame, so it has no repaint loop
-        // of its own. While the popup is open the pump must therefore run at
-        // ~60 Hz (15 ms per tick) — at the 500 ms fallback rate the popup
-        // repaints at ~2 fps and the slider jerks and feels frozen. Posting
-        // WM_PAINT to a visible main window is harmless: the system merges
-        // it into its own repaint. While the popup is closed the pump falls
-        // back to 500 ms and posts only while the window is HIDDEN (see the
-        // IsWindowVisible gate below): the window repaints on its own and
-        // extra WM_PAINTs would only cause redundant full redraws.
-        std::thread::spawn(move || {
-            let mut hwnd = None;
-            loop {
-                // The popup viewport is created/destroyed dynamically, so
-                // its window is looked up fresh every tick (FindWindowW is
-                // cheap) — never cached; a failed lookup means "closed".
-                let popup_open = unsafe {
-                    FindWindowW(None, w!("brightctl-popup"))
-                        .map(|h| IsWindowVisible(h).as_bool())
-                        .unwrap_or(false)
-                };
-                if popup_open {
-                    std::thread::sleep(Duration::from_millis(15));
-                } else {
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-                if hwnd.is_none() {
-                    hwnd = find_main_window();
-                }
-                if let Some(h) = hwnd {
-                    unsafe {
-                        // Post every tick while the popup is open (that is
-                        // what repaints it, via the root frame); otherwise
-                        // post only while the window is HIDDEN — the case
-                        // the original pump existed for; a visible window
-                        // repaints itself and would only be slowed down.
-                        if popup_open || !IsWindowVisible(h).as_bool() {
-                            let _ = PostMessageW(h, WM_PAINT, WPARAM(0), LPARAM(0));
-                        }
-                    }
-                }
-            }
-        });
-
         Self {
             screen: Screen::Starting,
             tray,
@@ -737,7 +699,9 @@ impl BrightApp {
             night,
             autostart_on: autostart::is_enabled(),
             dwm_done: false,
-            popup_style_needed: false,
+            window_style_needed: false,
+            last_full_size: FULL_WINDOW_SIZE,
+            last_full_pos: None,
             last_tray_click: None,
             start_hidden,
             hide_frames: 0,
@@ -777,7 +741,7 @@ impl BrightApp {
     fn refresh(&mut self) {
         // Carry over state that must survive a re-enumeration.
         self.carry = match &self.screen {
-            Screen::Running(r) => Some((r.popup_open, r.popup_pos, r.save_on_change)),
+            Screen::Running(r) => Some((r.mode, r.popup_pos, r.save_on_change)),
             _ => None,
         };
         self.screen = Screen::Starting;
@@ -814,8 +778,8 @@ impl BrightApp {
                 } => {
                     self.epoch += 1;
                     let carried = self.carry.take();
-                    let (popup_open, popup_pos, save_on_change) =
-                        carried.unwrap_or((false, None, self.shared.saving()));
+                    let (mode, popup_pos, save_on_change) =
+                        carried.unwrap_or((WinMode::Full, None, self.shared.saving()));
                     self.shared
                         .save_on_change
                         .store(save_on_change, Ordering::Relaxed);
@@ -827,7 +791,7 @@ impl BrightApp {
                         capable,
                         initial,
                         save_on_change,
-                        popup_open,
+                        mode,
                         popup_pos,
                     ));
                 }
@@ -845,8 +809,7 @@ impl BrightApp {
                                 // Do not race the hardware with an immediate
                                 // refresh read.
                                 running.next_refresh = Instant::now() + REFRESH_INTERVAL;
-                                running.status =
-                                    Status::Info(format!("{previous}% → {percent}%"));
+                                running.status = Status::Info(format!("{previous}% → {percent}%"));
                                 running.committed = percent;
                                 running.changed_at = Some(Instant::now());
                             }
@@ -926,8 +889,7 @@ impl BrightApp {
         let autostart_item = tray.autostart_item.clone();
         while let Ok(event) = self.menu_rx.try_recv() {
             if event.id == open_id {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.open_full_window(ctx);
             } else if event.id == autostart_id {
                 self.toggle_autostart(&autostart_item);
             } else if event.id == quit_id {
@@ -952,8 +914,9 @@ impl BrightApp {
         }
     }
 
-    /// Left tray click toggles the popup slider window; the icon rect decides
-    /// where it appears.
+    /// Left tray click toggles the compact Popup-mode window; the icon rect
+    /// decides where it appears. With the Full window showing, the click
+    /// only brings it to the front (the tray menu opens it from anywhere).
     fn toggle_popup(
         &mut self,
         position: tray_icon::dpi::PhysicalPosition<f64>,
@@ -972,15 +935,70 @@ impl BrightApp {
         let Screen::Running(running) = &mut self.screen else {
             return;
         };
-        if running.popup_open {
-            running.popup_open = false;
-            ctx.request_repaint();
+        // Ask the OS about visibility: that also covers the startup frames
+        // where eframe force-shows the window (anti-white-flash) and any
+        // state we did not set ourselves.
+        let visible = main_window_visible();
+        if running.mode == WinMode::Popup && visible {
+            // Popup flyout showing: hide it back into the tray.
+            running.force_flush_pending();
+            hide_main_window(ctx);
             return;
         }
-        running.popup_pos = Some(clamp_popup_position(position, rect, ctx));
-        running.popup_open = true;
-        self.popup_style_needed = true;
+        if running.mode == WinMode::Full && visible {
+            // Full window showing: just bring it to the front.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            return;
+        }
+        // Hidden (either mode): enter Popup mode and show the flyout.
+        let pos = clamp_popup_position(position, rect, ctx);
+        running.popup_pos = Some(pos);
+        running.mode = WinMode::Popup;
+        self.window_style_needed = true;
+        // Re-apply the DWM styling after the decoration switch.
+        self.dwm_done = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
+        // The popup no longer hides on focus loss, so keep it usable above
+        // other windows while it is open (cleared again on entering Full).
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::AlwaysOnTop,
+        ));
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+            POPUP_WIDTH,
+            POPUP_HEIGHT,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         ctx.request_repaint();
+    }
+
+    /// Tray menu «Открыть»/Open: show the main window in Full mode,
+    /// restoring the saved full-window geometry after a Popup-mode visit.
+    fn open_full_window(&mut self, ctx: &egui::Context) {
+        if let Screen::Running(running) = &mut self.screen {
+            if running.mode == WinMode::Popup {
+                running.mode = WinMode::Full;
+                self.window_style_needed = true;
+                // Re-apply the DWM styling after the decoration switch.
+                self.dwm_done = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::Normal,
+                ));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                    self.last_full_size[0],
+                    self.last_full_size[1],
+                )));
+                if let Some(pos) = self.last_full_pos {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+                }
+            }
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
     /// Toggle the Windows autostart registry value; keep tray checkbox and
@@ -1011,7 +1029,9 @@ impl BrightApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             hide_main_window(ctx);
             if let Screen::Running(r) = &mut self.screen {
-                r.popup_open = false;
+                // No further frame may come for a while (the window is now
+                // hidden), so commit what the user set so far.
+                r.force_flush_pending();
             }
         }
     }
@@ -1085,19 +1105,25 @@ impl BrightApp {
     }
 }
 
-/// Take the popup window out of the taskbar and Alt-Tab (egui 0.29 does not
-/// expose skip-taskbar); retried until the native window exists.
-fn style_popup_window(popup_style_needed: &mut bool) {
-    if !*popup_style_needed {
+/// Set or clear the tool-window ex-style on the main window after a mode
+/// switch: the Popup-mode flyout must not take a taskbar button or show up
+/// in Alt-Tab, Full mode must have both (egui 0.29 does not expose
+/// skip-taskbar); retried until the native window exists.
+fn apply_window_mode_style(mode: WinMode, needed: &mut bool) {
+    if !*needed {
         return;
     }
-    let Ok(hwnd) = (unsafe { FindWindowW(None, w!("brightctl-popup")) }) else {
-        return; // not created yet this frame; retry
+    let Some(hwnd) = find_main_window() else {
+        return; // window not enumerable yet this frame; retry
     };
-    *popup_style_needed = false;
+    *needed = false;
     unsafe {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_TOOLWINDOW.0 as isize);
+        let ex_style = match mode {
+            WinMode::Popup => ex_style | WS_EX_TOOLWINDOW.0 as isize,
+            WinMode::Full => ex_style & !(WS_EX_TOOLWINDOW.0 as isize),
+        };
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
     }
 }
 
@@ -1108,16 +1134,52 @@ fn wide_null(text: &str) -> Vec<u16> {
 }
 
 /// Find the main window by title. Both localized titles are tried because
-/// the user can switch the UI language while the pump thread has not cached
-/// the handle yet; the "brightctl-popup" internal name is never localized.
+/// the user can switch the UI language at any time.
 fn find_main_window() -> Option<HWND> {
-    for title in [tr(Lang::Ru, Str::WindowTitle), tr(Lang::En, Str::WindowTitle)] {
+    for title in [
+        tr(Lang::Ru, Str::WindowTitle),
+        tr(Lang::En, Str::WindowTitle),
+    ] {
         let wide = wide_null(title);
         if let Ok(hwnd) = unsafe { FindWindowW(None, PCWSTR::from_raw(wide.as_ptr())) } {
             return Some(hwnd);
         }
     }
     None
+}
+
+/// Whether the main window is currently visible, straight from the OS.
+/// egui 0.29 does not expose window visibility, and the OS answer also
+/// covers the startup frames where eframe force-shows the window
+/// (anti-white-flash) regardless of our own state.
+fn main_window_visible() -> bool {
+    find_main_window()
+        .map(|h| unsafe { IsWindowVisible(h).as_bool() })
+        .unwrap_or(false)
+}
+
+/// Wake the main window's frame loop while it is hidden: Windows never sends
+/// WM_PAINT for a hidden window, and eframe 0.29 only runs update() from
+/// RedrawRequested (its repaint timers merely end in
+/// window.request_redraw(), which is suppressed for hidden windows), so
+/// request_repaint alone would let tray and worker events pile up unseen.
+/// Posting WM_PAINT makes winit validate the (empty) update region and emit
+/// RedrawRequested, which runs one update() pass. A visible window repaints
+/// on its own and extra WM_PAINTs would only cause redundant full redraws,
+/// so post only while the window is HIDDEN. Called from the tray listener
+/// threads and the worker thread right after request_repaint; this replaces
+/// the former polling pump thread (removed with the popup viewport: its
+/// 15 ms root-frame repaint role is obsolete, and polling while hidden is
+/// strictly worse than posting when an event actually arrives).
+fn wake_hidden_main_window() {
+    let Some(hwnd) = find_main_window() else {
+        return; // window not enumerable yet; nothing to wake
+    };
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 // ------------------------------------------------------------------------
@@ -1216,10 +1278,7 @@ fn worker_handle(msg: WorkerMsg, state: &mut Option<WorkerCtx>, shared: &WorkerS
                 Err(message) => shared.push(WorkerEvent::InitFailed(message)),
             }
         }
-        WorkerMsg::Set {
-            percent,
-            selection,
-        } => {
+        WorkerMsg::Set { percent, selection } => {
             let Some(st) = state else { return };
             let previous = st.committed;
             let result = worker_write_percent(st, percent, selection);
@@ -1312,8 +1371,7 @@ fn worker_init(lang: Lang) -> Result<(Transport, Vec<CapableMonitor>, f32), Stri
 
     if capable.is_empty() {
         // No DDC/CI anywhere: the laptop internal panel fallback.
-        let percent = wmi::get_percent()
-            .map_err(|e| format!("{}{e}", tr(lang, Str::NoDdcWmi)))?;
+        let percent = wmi::get_percent().map_err(|e| format!("{}{e}", tr(lang, Str::NoDdcWmi)))?;
         return Ok((Transport::Wmi, Vec::new(), f32::from(percent)));
     }
 
@@ -1521,7 +1579,7 @@ impl Running {
         capable: Vec<CapableMonitor>,
         initial: f32,
         save_on_change: bool,
-        popup_open: bool,
+        mode: WinMode,
         popup_pos: Option<egui::Pos2>,
     ) -> Self {
         Self {
@@ -1538,7 +1596,7 @@ impl Running {
             next_refresh: Instant::now() + REFRESH_INTERVAL,
             status: Status::Idle,
             save_on_change,
-            popup_open,
+            mode,
             popup_pos,
             tx,
             shared,
@@ -1577,6 +1635,16 @@ impl Running {
         }
         self.pending = None;
         self.send_set(value);
+    }
+
+    /// Commit any pending value right away, bypassing the throttle. Used on
+    /// the hide paths (close-to-tray, popup ✕/Esc, tray toggle): the window
+    /// may not run another frame until the next tray or worker event, so
+    /// hiding is treated like a drag release.
+    fn force_flush_pending(&mut self) {
+        if let Some(value) = self.pending.take() {
+            self.send_set(value);
+        }
     }
 
     /// Send one write command to the worker thread right away.
@@ -1823,10 +1891,7 @@ impl Running {
                 ui.horizontal(|ui| {
                     let w = (ui.available_width() - 3.0 * ui.spacing().item_spacing.x) / 4.0;
                     for (label, delta) in [("−5", -5), ("−1", -1), ("+1", 1), ("+5", 5)] {
-                        if ui
-                            .add_sized([w, 26.0], egui::Button::new(label))
-                            .clicked()
-                        {
+                        if ui.add_sized([w, 26.0], egui::Button::new(label)).clicked() {
                             self.step(delta);
                         }
                     }
@@ -1900,10 +1965,8 @@ impl Running {
                                 }
                             }
                             Err(e) => {
-                                self.status = Status::Error(format!(
-                                    "{}{e}",
-                                    tr(lang, Str::AutostartPrefix)
-                                ));
+                                self.status =
+                                    Status::Error(format!("{}{e}", tr(lang, Str::AutostartPrefix)));
                             }
                         }
                     }
@@ -2003,6 +2066,17 @@ impl Running {
                     .inner_margin(egui::Margin::same(4.0))
                     .show(ui, |ui| {
                         ui.set_min_width(anchor.rect.width().max(150.0));
+                        // The global selection.bg_fill doubles as the slider
+                        // fill (amber), which would render the selected row
+                        // as amber-on-amber. In egui 0.29 a selected
+                        // selectable_label paints its background from
+                        // selection.bg_fill and its text from
+                        // selection.stroke.color, so scope a black
+                        // background with amber text for this menu only;
+                        // the panel itself stays dark.
+                        ui.style_mut().visuals.selection.bg_fill = egui::Color32::BLACK;
+                        ui.style_mut().visuals.selection.stroke =
+                            egui::Stroke::new(1.0_f32, ACCENT);
                         for (label, selection, selected) in &rows {
                             if ui.selectable_label(*selected, label).clicked() {
                                 clicked = Some(*selection);
@@ -2074,8 +2148,20 @@ impl Running {
         egui::ComboBox::from_id_salt("brightgui-monitor-select")
             .selected_text(format!("{}{selected}", tr(lang, Str::MonitorN)))
             .show_ui(ui, |ui| {
+                // The global selection.bg_fill doubles as the slider fill
+                // (amber), which would render the selected row as
+                // amber-on-amber. In egui 0.29 a selected selectable_value
+                // paints its background from selection.bg_fill and its text
+                // from selection.stroke.color, so scope a black background
+                // with amber text for this dropdown only.
+                ui.style_mut().visuals.selection.bg_fill = egui::Color32::BLACK;
+                ui.style_mut().visuals.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT);
                 for (pos, m) in self.capable.iter().enumerate() {
-                    ui.selectable_value(&mut self.selection, Selection::Single(pos), &m.description);
+                    ui.selectable_value(
+                        &mut self.selection,
+                        Selection::Single(pos),
+                        &m.description,
+                    );
                 }
                 ui.selectable_value(
                     &mut self.selection,
@@ -2114,11 +2200,14 @@ impl Running {
         });
     }
 
-    /// The compact tray popup: percent readout, small sun and a slider that
-    /// shares the exact same write path as the main window.
+    /// The compact tray popup, drawn into the main window while it is in
+    /// Popup mode: percent readout, small sun and a slider that shares the
+    /// exact same write path as the full window. Esc and the ✕ button hide
+    /// the window back into the tray.
     fn draw_popup(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.popup_open = false;
+            self.force_flush_pending();
+            hide_main_window(ctx);
             return;
         }
         egui::CentralPanel::default()
@@ -2137,12 +2226,11 @@ impl Running {
                             .color(TEXT),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let close = egui::Button::new(
-                            egui::RichText::new("✕").color(TEXT_DIM),
-                        )
-                        .fill(egui::Color32::TRANSPARENT);
+                        let close = egui::Button::new(egui::RichText::new("✕").color(TEXT_DIM))
+                            .fill(egui::Color32::TRANSPARENT);
                         if ui.add(close).clicked() {
-                            self.popup_open = false;
+                            self.force_flush_pending();
+                            hide_main_window(ctx);
                         }
                     });
                 });
@@ -2152,6 +2240,7 @@ impl Running {
                         .show_value(false)
                         .handle_shape(egui::style::HandleShape::Circle),
                 );
+                self.slider_focused = response.has_focus();
                 self.slider_interaction(&response);
             });
     }
@@ -2195,36 +2284,64 @@ impl eframe::App for BrightApp {
                 }
                 running.flush_pending();
 
-                // The compact popup near the tray icon shares the same
-                // Running state as the main window, so slider, hotkeys and
-                // popup all drive one throttled write path.
-                if running.popup_open && running.popup_pos.is_some() {
-                    ctx.show_viewport_immediate(
-                        popup_viewport_id(),
-                        popup_builder(running.popup_pos.unwrap()),
-                        |popup_ctx, _class| running.draw_popup(popup_ctx),
-                    );
-                    style_popup_window(&mut self.popup_style_needed);
+                // Remember the full-window geometry while it is in Full
+                // mode, so a later switch to Popup mode can restore it.
+                if running.mode == WinMode::Full {
+                    let (inner_size, outer_pos) = ctx.input(|i| {
+                        let vp = i.viewport();
+                        (
+                            vp.inner_rect.map(|r| [r.width(), r.height()]),
+                            vp.outer_rect.map(|r| r.min),
+                        )
+                    });
+                    if let Some(size) = inner_size {
+                        self.last_full_size = size;
+                    }
+                    if let Some(pos) = outer_pos {
+                        self.last_full_pos = Some(pos);
+                    }
                 }
 
-                let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-                running.background_refresh(focused);
-                let actions = running.draw(
-                    ctx,
-                    self.tray.as_ref(),
-                    &mut self.autostart_on,
-                    self.lang,
-                    &mut self.night,
-                );
+                let focused = ctx.input(|i| i.viewport().focused);
+                // Popup mode deliberately does NOT hide on focus loss: the
+                // Windows tray flyout (hidden-icons popup) closes around the
+                // time the user presses the popup slider, and the resulting
+                // focus shuffle used to hide the popup mid-interaction.
+                // Dismissal is via the ✕ button, Esc, or the tray toggle.
+                running.background_refresh(focused.unwrap_or(true));
+
+                // Apply or clear the tool-window ex-style after a mode
+                // switch (retried until the native window accepts it).
+                if self.window_style_needed {
+                    apply_window_mode_style(running.mode, &mut self.window_style_needed);
+                }
+
+                // In Popup mode the compact flyout content is drawn into
+                // the main window itself; it shares the same Running state,
+                // so slider, hotkeys and popup all drive one throttled
+                // write path.
+                let actions = if running.mode == WinMode::Popup {
+                    running.draw_popup(ctx);
+                    DrawActions::default()
+                } else {
+                    running.draw(
+                        ctx,
+                        self.tray.as_ref(),
+                        &mut self.autostart_on,
+                        self.lang,
+                        &mut self.night,
+                    )
+                };
                 retry = actions.refresh;
 
-                // Keep the popup lively even when the main window is hidden.
-                let popup_keepalive = running
-                    .popup_open
-                    .then_some(Duration::from_millis(200));
-                let delay = running
-                    .repaint_delay()
-                    .min(popup_keepalive.unwrap_or(REFRESH_INTERVAL));
+                // Popup mode stays lively at ~7 fps (150 ms) while visible;
+                // a pending write shortens that further (repaint_delay).
+                // Full mode and hidden windows keep the plain pacing.
+                let delay = if main_window_visible() && running.mode == WinMode::Popup {
+                    running.repaint_delay().min(Duration::from_millis(150))
+                } else {
+                    running.repaint_delay()
+                };
                 ctx.request_repaint_after(delay);
 
                 // Borrow of `running` ends above; the tray-menu rebuild and
@@ -2289,12 +2406,11 @@ fn failed_screen(ctx: &egui::Context, message: &str, lang: Lang) -> bool {
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(message).small().color(TEXT_DIM));
                 ui.add_space(16.0);
-                let button = egui::Button::new(
-                    egui::RichText::new(tr(lang, Str::Retry)).color(TEXT),
-                )
-                .fill(WIDGET_FILL)
-                .stroke(egui::Stroke::new(1.0_f32, ACCENT_DIM))
-                .rounding(egui::Rounding::same(8.0));
+                let button =
+                    egui::Button::new(egui::RichText::new(tr(lang, Str::Retry)).color(TEXT))
+                        .fill(WIDGET_FILL)
+                        .stroke(egui::Stroke::new(1.0_f32, ACCENT_DIM))
+                        .rounding(egui::Rounding::same(8.0));
                 if ui.add(button).clicked() {
                     retry = true;
                 }
@@ -2372,10 +2488,8 @@ fn apply_style(ctx: &egui::Context) {
         v.widgets.hovered.weak_bg_fill = WIDGET_HOVER;
         v.widgets.hovered.bg_fill = WIDGET_HOVER;
         // Pressed widgets pick up an accent tint; everything is pill-round.
-        v.widgets.active.weak_bg_fill =
-            egui::Color32::from_rgba_unmultiplied(0xff, 0xb7, 0x4d, 42);
-        v.widgets.active.bg_fill =
-            egui::Color32::from_rgba_unmultiplied(0xff, 0xb7, 0x4d, 42);
+        v.widgets.active.weak_bg_fill = egui::Color32::from_rgba_unmultiplied(0xff, 0xb7, 0x4d, 42);
+        v.widgets.active.bg_fill = egui::Color32::from_rgba_unmultiplied(0xff, 0xb7, 0x4d, 42);
         v.widgets.inactive.rounding = egui::Rounding::same(8.0);
 
         let s = &mut style.spacing;
@@ -2402,12 +2516,22 @@ fn card_frame() -> egui::Frame {
 }
 
 /// A small sun: filled circle plus 8 ray segments, drawn by hand.
-fn draw_sun(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: egui::Color32, bright: bool) {
+fn draw_sun(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    color: egui::Color32,
+    bright: bool,
+) {
     painter.circle_filled(center, radius, color);
     let inner = radius + 2.0;
     let outer = radius + if bright { 7.0 } else { 4.0 };
     let width: f32 = if bright { 2.0 } else { 1.5 };
-    let offset = if bright { 0.0 } else { std::f32::consts::FRAC_PI_8 };
+    let offset = if bright {
+        0.0
+    } else {
+        std::f32::consts::FRAC_PI_8
+    };
     for k in 0..8 {
         let angle = offset + k as f32 * std::f32::consts::TAU / 8.0;
         let (sin, cos) = angle.sin_cos();
@@ -2432,7 +2556,7 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         // Tall enough for three settings rows (night mode added a third).
-        .with_inner_size([440.0, 452.0])
+        .with_inner_size(FULL_WINDOW_SIZE)
         .with_title(tr(lang, Str::WindowTitle));
     // Same amber sun for the window icon and the tray icon.
     viewport = viewport.with_icon(std::sync::Arc::new(egui::IconData {
@@ -2518,12 +2642,9 @@ fn build_tray_menu(lang: Lang) -> Result<(Menu, CheckMenuItem), String> {
 
 fn try_create_tray(lang: Lang) -> Result<TrayUi, String> {
     let icon_data = icon::sun_icon_rgba();
-    let tray_icon = tray_icon::Icon::from_rgba(
-        icon_data,
-        icon::ICON_SIZE as u32,
-        icon::ICON_SIZE as u32,
-    )
-    .map_err(|e| format!("иконка: {e:?}"))?;
+    let tray_icon =
+        tray_icon::Icon::from_rgba(icon_data, icon::ICON_SIZE as u32, icon::ICON_SIZE as u32)
+            .map_err(|e| format!("иконка: {e:?}"))?;
 
     let (menu, autostart_item) = build_tray_menu(lang)?;
 
@@ -2548,7 +2669,9 @@ fn try_create_tray(lang: Lang) -> Result<TrayUi, String> {
 /// Wake the egui event loop whenever a tray event arrives, even while the
 /// main window is hidden, and FORWARD every event into the UI-side queues:
 /// the global tray-icon receivers are single-consumer, so draining them here
-/// would starve `poll_tray_events` on the UI thread.
+/// would starve `poll_tray_events` on the UI thread. While the window is
+/// hidden, request_repaint alone is not enough to get update() to run — the
+/// WM_PAINT wake below is (see wake_hidden_main_window).
 fn listen_for_tray_events(
     ctx: &egui::Context,
     menu_tx: std::sync::mpsc::Sender<MenuEvent>,
@@ -2560,6 +2683,7 @@ fn listen_for_tray_events(
         while let Ok(event) = receiver.recv() {
             let _ = menu_tx.send(event);
             menu_ctx.request_repaint();
+            wake_hidden_main_window();
         }
     });
     let tray_ctx = ctx.clone();
@@ -2568,20 +2692,9 @@ fn listen_for_tray_events(
         while let Ok(event) = receiver.recv() {
             let _ = tray_tx.send(event);
             tray_ctx.request_repaint();
+            wake_hidden_main_window();
         }
     });
-}
-
-/// Popup window builder: frameless, always on top, positioned near the tray.
-fn popup_builder(pos: egui::Pos2) -> egui::ViewportBuilder {
-    egui::ViewportBuilder::default()
-        .with_title("brightctl-popup")
-        .with_decorations(false)
-        .with_resizable(false)
-        .with_always_on_top()
-        .with_active(true)
-        .with_position(pos)
-        .with_inner_size([POPUP_WIDTH, POPUP_HEIGHT])
 }
 
 /// Popup visual: dark rounded card matching the main window.
@@ -2609,9 +2722,16 @@ fn clamp_popup_position(
     let icon_top = rect.position.y;
     let icon_bottom = rect.position.y + f64::from(rect.size.height);
 
-    let (left, top, right, bottom) =
-        monitor_work_area(POINT { x: icon_center_x as i32, y: icon_bottom as i32 })
-            .unwrap_or((0.0, 0.0, f64::from(screen_width_px()), f64::from(screen_height_px())));
+    let (left, top, right, bottom) = monitor_work_area(POINT {
+        x: icon_center_x as i32,
+        y: icon_bottom as i32,
+    })
+    .unwrap_or((
+        0.0,
+        0.0,
+        f64::from(screen_width_px()),
+        f64::from(screen_height_px()),
+    ));
 
     let mut x = icon_center_x - width / 2.0;
     if x < left + 4.0 {
@@ -2759,14 +2879,20 @@ mod tests {
             .collect();
         assert_eq!(sets, vec![20]);
         assert_eq!(
-            batch.iter().filter(|m| matches!(m, WorkerMsg::Set { .. })).count(),
-            1
-        );
-        assert!(
             batch
                 .iter()
-                .any(|m| matches!(m, WorkerMsg::Query { gen: 3, epoch: 1, .. }))
+                .filter(|m| matches!(m, WorkerMsg::Set { .. }))
+                .count(),
+            1
         );
+        assert!(batch.iter().any(|m| matches!(
+            m,
+            WorkerMsg::Query {
+                gen: 3,
+                epoch: 1,
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -2804,7 +2930,10 @@ mod tests {
         assert_eq!(nights, vec![(true, 100)]);
         // The Set and the non-coalescable message still survive.
         assert_eq!(
-            batch.iter().filter(|m| matches!(m, WorkerMsg::Set { .. })).count(),
+            batch
+                .iter()
+                .filter(|m| matches!(m, WorkerMsg::Set { .. }))
+                .count(),
             1
         );
     }
